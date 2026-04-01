@@ -18,7 +18,7 @@ with st.sidebar:
     st.header("Subject Property")
     address = st.text_input(
         "Address",
-        value="19103 2nd Ave SE Bothell WA",
+        value="",
         help="Full address including city and state",
     )
 
