@@ -4,3 +4,4 @@ geopy>=2.4
 pandas>=2.0
 folium>=0.16
 streamlit-folium>=0.20
+anthropic>=0.25
