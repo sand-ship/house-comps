@@ -1,0 +1,6 @@
+streamlit>=1.32
+requests>=2.31
+geopy>=2.4
+pandas>=2.0
+folium>=0.16
+streamlit-folium>=0.20
