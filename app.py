@@ -1,6 +1,8 @@
 """Streamlit app for finding house sale comps via Redfin + AI analysis."""
 
+import math
 import os
+from datetime import date
 import pandas as pd
 import streamlit as st
 import folium
@@ -10,8 +12,83 @@ import anthropic
 from redfin import geocode_address, fetch_sold_comps, lookup_property_details, enrich_comps_with_rentcast
 
 st.set_page_config(page_title="House Comps", page_icon="🏠", layout="wide")
+
+st.markdown("""
+<style>
+/* ── Mobile responsiveness ───────────────────────────────────────────── */
+
+/* Make the sidebar toggle button larger and more prominent on mobile */
+@media (max-width: 768px) {
+    [data-testid="collapsedControl"] {
+        display: flex !important;
+        top: 0.5rem !important;
+        left: 0.5rem !important;
+        background: #2563eb !important;
+        border-radius: 6px !important;
+        padding: 4px 8px !important;
+        z-index: 999 !important;
+    }
+    [data-testid="collapsedControl"] svg {
+        fill: white !important;
+        width: 20px !important;
+        height: 20px !important;
+    }
+
+    /* Ensure sidebar takes full width on mobile when open */
+    [data-testid="stSidebar"] {
+        width: 100% !important;
+        min-width: 100% !important;
+    }
+    [data-testid="stSidebar"] > div:first-child {
+        width: 100% !important;
+        padding: 1rem !important;
+    }
+
+    /* Stack metric cards vertically on small screens */
+    [data-testid="stHorizontalBlock"] {
+        flex-wrap: wrap !important;
+    }
+    [data-testid="stHorizontalBlock"] > div {
+        min-width: 45% !important;
+    }
+
+    /* Make the dataframe scroll horizontally */
+    [data-testid="stDataFrame"] {
+        overflow-x: auto !important;
+    }
+
+    /* Larger touch targets for inputs */
+    input, select, textarea {
+        font-size: 16px !important; /* prevents iOS zoom on focus */
+    }
+
+    /* Full-width buttons */
+    .stButton > button {
+        width: 100% !important;
+    }
+}
+
+/* Make folium map responsive */
+.folium-map iframe {
+    width: 100% !important;
+}
+</style>
+""", unsafe_allow_html=True)
+
 st.title("🏠 House Comps Finder")
 st.caption("Pulls recent sold data from Redfin and ranks the best comps using AI.")
+
+# Mobile hint — only visible on small screens via CSS
+st.markdown("""
+<div style="display:none" id="mobile-hint">
+    <div style="background:#eff6ff;border:1px solid #bfdbfe;border-radius:8px;padding:10px 14px;margin-bottom:12px;font-size:14px">
+        📋 <strong>Tap the arrow (←) in the top-left</strong> to open the controls panel.
+    </div>
+</div>
+<style>
+@media (max-width: 768px) { #mobile-hint { display: block !important; } }
+</style>
+""", unsafe_allow_html=True)
 
 # ── Sidebar ──────────────────────────────────────────────────────────────────
 with st.sidebar:
@@ -158,6 +235,8 @@ LNG_COL   = next((c for c in df.columns if "LONG" in c.upper() or "LON" in c.upp
 DATE_COL  = next((c for c in df.columns if "SOLD DATE" in c.upper() or "CLOSE" in c.upper()), None)
 ADDR_COL  = next((c for c in df.columns if c.upper() == "ADDRESS"), "ADDRESS")
 DOM_COL   = next((c for c in df.columns if "DAYS ON MARKET" in c.upper()), None)
+YEAR_COL  = next((c for c in df.columns if "YEAR BUILT" in c.upper()), None)
+LOT_COL   = next((c for c in df.columns if "LOT SIZE" in c.upper() or "LOT SQ" in c.upper()), None)
 URL_COL   = next((c for c in df.columns if "URL" in c.upper()), None)
 TYPE_COL  = next((c for c in df.columns if "PROPERTY TYPE" in c.upper()), None)
 
@@ -170,6 +249,25 @@ if SQFT_COL:
     df["_sqft"] = to_num(df[SQFT_COL])
 if "_price" in df.columns and "_sqft" in df.columns:
     df["_ppsf"] = (df["_price"] / df["_sqft"]).round(0)
+
+# Compute distance from subject property
+if LAT_COL and LNG_COL:
+    df["_lat"] = pd.to_numeric(df[LAT_COL], errors="coerce")
+    df["_lng"] = pd.to_numeric(df[LNG_COL], errors="coerce")
+
+    def _haversine_miles(row):
+        lat2, lng2 = row["_lat"], row["_lng"]
+        if pd.isna(lat2) or pd.isna(lng2):
+            return None
+        lat1, lng1 = geo["lat"], geo["lng"]
+        R = 3958.8
+        phi1, phi2 = math.radians(lat1), math.radians(lat2)
+        dphi = math.radians(lat2 - lat1)
+        dlam = math.radians(lng2 - lng1)
+        a = math.sin(dphi / 2) ** 2 + math.cos(phi1) * math.cos(phi2) * math.sin(dlam / 2) ** 2
+        return round(R * 2 * math.asin(math.sqrt(a)), 2)
+
+    df["_dist_mi"] = df.apply(_haversine_miles, axis=1)
 
 # ── Summary cards ─────────────────────────────────────────────────────────
 st.subheader(f"📊 {len(df)} comps found")
@@ -184,8 +282,6 @@ if "_sqft" in df:
 
 # ── Map ───────────────────────────────────────────────────────────────────
 if LAT_COL and LNG_COL:
-    df["_lat"] = pd.to_numeric(df[LAT_COL], errors="coerce")
-    df["_lng"] = pd.to_numeric(df[LNG_COL], errors="coerce")
     map_df = df.dropna(subset=["_lat", "_lng"])
 
     m = folium.Map(location=[geo["lat"], geo["lng"]], zoom_start=13, tiles="CartoDB positron")
@@ -217,29 +313,39 @@ if LAT_COL and LNG_COL:
 # ── Comps table ────────────────────────────────────────────────────────────
 st.subheader("All comps")
 
-display_cols = [c for c in [ADDR_COL, PRICE_COL, SQFT_COL, BEDS_COL, BATH_COL] if c]
-rename = {ADDR_COL: "Address", PRICE_COL: "Sale Price",
-          SQFT_COL: "Sqft", BEDS_COL: "Beds", BATH_COL: "Baths"}
+rename = {
+    ADDR_COL: "Address", PRICE_COL: "Sale Price",
+    SQFT_COL: "Sqft", BEDS_COL: "Beds", BATH_COL: "Baths",
+    YEAR_COL: "Year Built", LOT_COL: "Lot Sqft", DOM_COL: "DOM",
+    "_dist_mi": "Dist (mi)",
+}
 
 if "_ppsf" in df.columns:
     df["$/sqft"] = df["_ppsf"].apply(lambda v: f"${v:,.0f}" if pd.notna(v) else "")
-    display_cols.append("$/sqft")
 
-# RentCast-enriched columns (sold date, original list price, DOM)
+# Core columns — always show if present
+display_cols = [c for c in [ADDR_COL, PRICE_COL, SQFT_COL, BEDS_COL, BATH_COL, YEAR_COL, LOT_COL] if c]
+if "$/sqft" in df.columns:
+    display_cols.append("$/sqft")
+if DOM_COL:
+    display_cols.append(DOM_COL)
+if "_dist_mi" in df.columns:
+    display_cols.append("_dist_mi")
+
+# RentCast-enriched columns (sold date, original list price, overridden DOM)
 has_enrichment = "_sold_date" in df.columns and df["_sold_date"].astype(str).str.strip().any()
 if has_enrichment:
     df["_list_price_fmt"] = df["_list_price"].apply(
         lambda v: f"${int(float(v)):,}" if str(v).strip() and str(v) != "nan" else ""
     )
-    display_cols = [ADDR_COL, "_sold_date", PRICE_COL, "_list_price_fmt", "_dom", SQFT_COL, BEDS_COL, BATH_COL]
-    display_cols = [c for c in display_cols if c]
+    # Insert sold date + list price near the front; replace DOM with enriched value
+    enriched_front = [c for c in [ADDR_COL, "_sold_date", PRICE_COL, "_list_price_fmt"] if c]
+    enriched_rest  = [c for c in display_cols if c not in enriched_front and c != DOM_COL]
+    display_cols = enriched_front + ["_dom"] + enriched_rest
     rename.update({"_sold_date": "Sold Date", "_list_price_fmt": "List Price", "_dom": "DOM"})
 else:
     if has_enrichment is False:
-        st.caption("ℹ️ Provide a RentCast API key and click **Find Comps** to see Sold Date, List Price, and DOM.")
-
-if "_ppsf" in df.columns and "$/sqft" not in display_cols:
-    display_cols.append("$/sqft")
+        st.caption("ℹ️ Provide a RentCast API key and click **Find Comps** to see Sold Date, List Price, and enriched DOM.")
 
 if URL_COL:
     df["Redfin"] = df[URL_COL].apply(
@@ -269,13 +375,21 @@ if st.button("Analyze Best Comps", type="primary"):
         st.stop()
 
     # Build a clean CSV of the comps to feed Claude
-    analysis_cols = [c for c in [ADDR_COL, PRICE_COL, SQFT_COL, BEDS_COL, BATH_COL, TYPE_COL] if c]
+    analysis_col_candidates = [
+        ADDR_COL, PRICE_COL, SQFT_COL, BEDS_COL, BATH_COL,
+        YEAR_COL, LOT_COL, DOM_COL, TYPE_COL, "_dist_mi",
+    ]
+    analysis_cols = [c for c in analysis_col_candidates if c and c in df.columns]
     for enriched in ["_sold_date", "_list_price_fmt", "_dom"]:
-        if enriched in df.columns:
+        if enriched in df.columns and enriched not in analysis_cols:
             analysis_cols.append(enriched)
-    if "_ppsf" in df.columns:
+    if "$/sqft" in df.columns:
         analysis_cols.append("$/sqft")
-    analysis_rename = {**rename, "_sold_date": "Sold Date", "_list_price_fmt": "List Price", "_dom": "DOM"}
+    analysis_rename = {
+        **rename,
+        "_sold_date": "Sold Date", "_list_price_fmt": "List Price",
+        "_dom": "DOM", "_dist_mi": "Dist (mi)",
+    }
     comps_csv = df[[c for c in analysis_cols if c in df.columns]].rename(columns=analysis_rename).to_csv(index=False)
 
     subject_block = f"""Address: {address}
@@ -286,7 +400,16 @@ Lot Size: {subj_lot:,} sqft
 Year Built: {subj_year}
 Notable Features: {subj_features}"""
 
+    today = date.today()
+    cutoff_90  = today.replace(day=1)  # just used for label; actual date math below
+    from datetime import timedelta
+    cutoff_90d  = (today - timedelta(days=90)).isoformat()
+    cutoff_180d = (today - timedelta(days=sold_days)).isoformat()
+
     prompt = f"""You are a real estate comps analyst supporting a listing agent in the Seattle metro area (Windermere/John L. Scott caliber). Your job is to evaluate recent home sales to identify the best comparable properties (comps) for pricing a single-family home.
+
+**Today's date: {today.isoformat()}**
+The comp data covers sales from {cutoff_180d} through today. Reference all dates and recency relative to {today.isoformat()}, not any other assumed date.
 
 **Subject Property:**
 {subject_block}
@@ -295,27 +418,26 @@ Notable Features: {subj_features}"""
 Review the provided list of candidate comps and select the 3–5 strongest ones to support a listing price recommendation.
 
 **Comp Selection Criteria (prioritize in this order):**
-1. Sold within the last 90 days (max 180 days if market is slow)
-2. Within 1-mile radius if possible; expand to 2 miles only if necessary
-3. Within ±200 sq ft of subject property
+1. Sold within the last 90 days (on or after {cutoff_90d}); use up to {sold_days} days ({cutoff_180d}) only if market is thin
+2. Within 1-mile radius if possible; expand to 2 miles only if necessary — use the "Dist (mi)" column
+3. Within ±200 sq ft of subject property — use the "Sqft" column
 4. Same property type (single-family preferred, no condos or townhomes unless unavoidable)
 5. Similar bed/bath count (±1 bed acceptable)
-6. Similar lot size, age, and condition where possible
+6. Similar lot size (within ~20%) and age (within ~10 years) — use "Lot Sqft" and "Year Built" columns
 7. No distressed sales (foreclosures, estate sales) unless market warrants
 
 **For each selected comp, provide:**
-- Address and sale price
-- Price per sq ft
-- Days on market (if available)
+- Address, sale price, $/sqft, distance from subject
+- Sqft, lot size, year built, beds/baths
+- Days on market
 - Key similarities and differences vs. the subject property
-- Any adjustments needed (positive or negative) and estimated dollar value
+- Dollar adjustments for sqft difference, lot size difference, age difference, and condition
 
 **Output format:**
-1. **Recommended Comps Table** — top 3–5 in a markdown table
-2. **Suggested List Price Range** — with brief justification (2–3 sentences)
-3. **Market Observations** — any outliers, trends, or anomalies worth flagging
-
-**Note:** Days on market and sold dates may be absent from the data — work with what's available and flag any data gaps.
+1. **Recommended Comps Table** — top 3–5 in a markdown table with columns: Address | Sale Price | $/sqft | Sqft | Lot | Year | Beds/Baths | DOM | Dist
+2. **Adjustments** — for each comp, list the adjustments applied and net adjusted value
+3. **Suggested List Price Range** — with brief justification (2–3 sentences)
+4. **Market Observations** — outliers, trends, or anomalies worth flagging; note any data gaps
 
 **Comp data (CSV):**
 {comps_csv}"""
