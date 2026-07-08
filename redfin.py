@@ -104,9 +104,9 @@ def fetch_sold_comps(
         if not row.get("ADDRESS"):
             continue
         sale_type = row.get("SALE TYPE", "").lower().strip()
-        status    = row.get("STATUS", "").lower().strip()
-        # Accept rows explicitly marked as past sales, or rows with no active status
-        if sale_type in sold_types or (not status and not sale_type):
+        # Only accept rows with explicit sold-type markers.
+        # This filters out new-construction Plan listings which have blank SALE TYPE.
+        if sale_type in sold_types:
             results.append(row)
     return results
 
